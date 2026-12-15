@@ -30,72 +30,49 @@ namespace HelloImGui
 
     ScreenBounds WindowGeometryHelper::AppWindowBoundsInitial(const std::vector<ScreenBounds>& allMonitorsWorkAreas)
     {
-        assert(mGeometry.monitorIdx >= 0);
-        if (mGeometry.monitorIdx >= allMonitorsWorkAreas.size())
+        // A sleeping desktop may temporarily expose no monitors. Keep saved windowed geometry
+        // available and let the backend place the window until a work area is known.
+        if (!allMonitorsWorkAreas.empty() &&
+            static_cast<size_t>(mGeometry.monitorIdx) >= allMonitorsWorkAreas.size())
         {
             fprintf(stderr, "HelloImGui: could not use non existent monitor #%i!\n", mGeometry.monitorIdx);
             mGeometry.monitorIdx = 0;
         }
 
-        // if maximized, use the full work area of the selected monitor
-        if (mGeometry.windowSizeState == WindowSizeState::Maximized)
+        if (!allMonitorsWorkAreas.empty() && mGeometry.windowSizeState == WindowSizeState::Maximized)
         {
-            auto monitorBounds = allMonitorsWorkAreas[mGeometry.monitorIdx];
-            return monitorBounds;
+            return allMonitorsWorkAreas[mGeometry.monitorIdx];
         }
 
-        // if full screen, let the backend handle the positioning, but pass the size
-        // so that it can change the resolution if required
+        // Pass the requested size to the backend if it has to change the resolution.
         if (mGeometry.fullScreenMode != FullScreenMode::NoFullScreen)
         {
-            // auto monitorBounds = allMonitorsWorkAreas[mGeometry.monitorIdx];
-            // return WindowBounds(None, self.imgui_app_params.app_window_size)
-            ScreenBounds r;
-            r.size = mGeometry.size;
-            return r;
+            return {DefaultScreenPosition, mGeometry.size};
         }
 
-        //
-        // Standard windowed mode
-        //
         std::optional<ScreenBounds> windowBoundsLastRun;
         if (mRestoreLast)
-          windowBoundsLastRun = HelloImGuiIniSettings::LoadLastRunWindowBounds(mWindowGeometryIniFilename);
-
-        // Window Size
-        auto computeSize = [&]() -> ScreenSize
         {
-            if (mRestoreLast && windowBoundsLastRun.has_value())
-                return windowBoundsLastRun->size;
-            if (!mGeometry.sizeAuto)
-                return mGeometry.size;
+            windowBoundsLastRun = HelloImGuiIniSettings::LoadLastRunWindowBounds(mWindowGeometryIniFilename);
+        }
 
-            return ScreenSize{150, 150};
-        };
-        auto windowSize = computeSize();
-
-        // Window position
-        auto centerWindowOnMonitor = [&]() -> ScreenPosition {
-            auto monitorIdx = mGeometry.monitorIdx;
-            auto pos = allMonitorsWorkAreas[monitorIdx].WinPositionCentered(windowSize);
-            return pos;
-        };
-
-        auto computeWindowPosition = [&]() -> ScreenPosition {
-            if (mGeometry.positionMode == WindowPositionMode::FromCoords)
-                return mGeometry.position;
-            if (mRestoreLast && windowBoundsLastRun.has_value())
-                return windowBoundsLastRun->position;
-            else
-                return centerWindowOnMonitor();
-        };
-
-        auto windowPosition = computeWindowPosition();
-
-        auto windowBoundsInitial = ScreenBounds{windowPosition, windowSize};
-        return windowBoundsInitial;
+        // Auto-size measures widgets after creating a small initial window.
+        const ScreenSize initialSize = mGeometry.sizeAuto ? ScreenSize{150, 150} : mGeometry.size;
+        const auto windowSize = windowBoundsLastRun ? windowBoundsLastRun->size : initialSize;
+        if (mGeometry.positionMode == WindowPositionMode::FromCoords)
+        {
+            return {mGeometry.position, windowSize};
+        }
+        if (windowBoundsLastRun)
+        {
+            return *windowBoundsLastRun;
+        }
+        if (allMonitorsWorkAreas.empty())
+        {
+            return {DefaultScreenPosition, windowSize};
+        }
+        return {allMonitorsWorkAreas[mGeometry.monitorIdx].WinPositionCentered(windowSize), windowSize};
     }
-
 
     SearchForMonitorResult SearchForMonitor(
         const std::vector<ScreenBounds>& monitorsWorkAreas, const AppWindowParams& appWindowParams)
@@ -168,59 +145,66 @@ namespace HelloImGui
         backendWindowHelper->SetWindowBounds(window, windowBounds);
     }
 
-    ScreenBounds WindowGeometryHelper::GetCurrentMonitorWorkArea(BackendApi::IBackendWindowHelper *backendWindowHelper, BackendApi::WindowPointer window)
+    // A work area is only meaningful for its own monitor list. Resolve it from one snapshot
+    // so that removing a screen cannot leave an index pointing into another list.
+    static std::optional<ScreenBounds> FindMonitorWorkArea(const WindowGeometry& geometry,
+                                                           const std::vector<ScreenBounds>& areas,
+                                                           const ScreenPosition& position)
     {
-        auto windowBounds = backendWindowHelper->GetWindowBounds(window);
-        int monitorIdx = GetMonitorIndexFromWindowPosition(backendWindowHelper, windowBounds.position);
-        auto areas = backendWindowHelper->GetMonitorsWorkAreas();
-        auto r = areas[monitorIdx];
-        return r;
-    }
-
-    int WindowGeometryHelper::GetMonitorIndexFromWindowPosition(BackendApi::IBackendWindowHelper *backendWindowHelper, const ScreenPosition& windowPosition) const
-    {
-        if (mGeometry.fullScreenMode != FullScreenMode::NoFullScreen)
-            return mGeometry.monitorIdx;
-
-        auto monitorsWorkAreas = backendWindowHelper->GetMonitorsWorkAreas();
-
-        for (int monitorIdx = 0; monitorIdx < monitorsWorkAreas.size(); monitorIdx++)
+        if (areas.empty())
         {
-            auto monitor_work_area = monitorsWorkAreas[monitorIdx];
-            if (monitor_work_area.Contains(windowPosition))
-                return monitorIdx;
+            return std::nullopt;
+        }
+        if (geometry.fullScreenMode != FullScreenMode::NoFullScreen &&
+            static_cast<size_t>(geometry.monitorIdx) < areas.size())
+        {
+            return areas[geometry.monitorIdx];
         }
 
-        // Handle failure and lost windows:
-        // if we did not find any monitor containing the window position, return the closest monitor
-        int minDistance = 1000000;
-        int bestMonitorIdx = -1;
-        for (int monitorIdx = 0; monitorIdx < monitorsWorkAreas.size(); monitorIdx++)
+        const ScreenBounds* closest = &areas.front();
+        int minDistance = closest->DistanceFromPixel(position);
+        for (const auto& area : areas)
         {
-            auto monitor_work_area = monitorsWorkAreas[monitorIdx];
-            int distance = monitor_work_area.DistanceFromPixel(windowPosition);
+            if (area.Contains(position))
+            {
+                return area;
+            }
+            const int distance = area.DistanceFromPixel(position);
             if (distance < minDistance)
             {
+                closest = &area;
                 minDistance = distance;
-                bestMonitorIdx = monitorIdx;
             }
         }
+        return *closest;
+    }
 
-        return bestMonitorIdx;
+    ScreenBounds WindowGeometryHelper::GetCurrentMonitorWorkArea(
+        BackendApi::IBackendWindowHelper* backendWindowHelper, BackendApi::WindowPointer window)
+    {
+        const auto bounds = backendWindowHelper->GetWindowBounds(window);
+        return FindMonitorWorkArea(mGeometry, backendWindowHelper->GetMonitorsWorkAreas(), bounds.position)
+            .value_or(bounds);
     }
 
     void WindowGeometryHelper::EnsureWindowFitsMonitor(
         BackendApi::IBackendWindowHelper *backendWindowHelper, BackendApi::WindowPointer window,
         std::function<void()> fnBeforeChangingWindowBounds)
     {
-        auto currentMonitorWorkArea = GetCurrentMonitorWorkArea(backendWindowHelper, window);
+        const auto currentWindowBounds = backendWindowHelper->GetWindowBounds(window);
+        const auto area = FindMonitorWorkArea(
+            mGeometry, backendWindowHelper->GetMonitorsWorkAreas(), currentWindowBounds.position);
+        if (!area)
+        {
+            return;
+        }
+        auto currentMonitorWorkArea = *area;
 
 #ifdef _WIN32
         currentMonitorWorkArea.position[1] += 35;  // Because windows are unmovable if their top edge if out of screen
         currentMonitorWorkArea.size[1] -= 35;  // Because the windows start bar is huge and not handled by glfwGetMonitorWorkarea
 #endif
 
-        auto currentWindowBounds = backendWindowHelper->GetWindowBounds(window);
         auto currentWindowBoundsNew = currentMonitorWorkArea.EnsureWindowFitsThisMonitor(currentWindowBounds);
         if ( !(currentWindowBoundsNew == currentWindowBounds))
         {

@@ -23,67 +23,99 @@ namespace HelloImGui { namespace BackendApi
             gRenderCallbackDuringResize_Glfw();
     }
 
-
+    // Use the same list of native monitors for the work areas and the fullscreen target.
+    // Handles are borrowed from GLFW and only used during this enumeration or window creation.
+    static std::vector<ScreenBounds> MonitorWorkAreas(GLFWmonitor* const* monitors, int count)
+    {
+        std::vector<ScreenBounds> areas;
+        for (int index = 0; index < count; ++index)
+        {
+            ScreenBounds bounds;
+            glfwGetMonitorWorkarea(
+                monitors[index], &bounds.position[0], &bounds.position[1], &bounds.size[0], &bounds.size[1]);
+#ifdef _WIN32
+            // Account for the difference in GLFW and SDL window positions.
+            bounds.position[1] += 12;
+            bounds.size[1] -= 12;
+#endif
+            areas.push_back(bounds);
+        }
+        return areas;
+    }
 
     WindowPointer GlfwWindowHelper::CreateWindow(AppWindowParams &appWindowParams, const BackendOptions& backendOptions,
                                                  std::function<void()> renderCallbackDuringResize)
     {
         gRenderCallbackDuringResize_Glfw = renderCallbackDuringResize;
 
-        auto searchMonitorResult = SearchForMonitor(GetMonitorsWorkAreas(), appWindowParams);
-        int realMonitorIdx = searchMonitorResult.monitorIdx;
-        if (searchMonitorResult.newPosition.has_value())
-            appWindowParams.windowGeometry.position = searchMonitorResult.newPosition.value();
+        auto& geometry = appWindowParams.windowGeometry;
+        auto& windowSize = geometry.size;
+        auto& windowPosition = geometry.position;
+        GLFWmonitor* monitor = nullptr;
 
-
-        GLFWwindow *noWindowSharedResources = nullptr;
-        GLFWmonitor *monitor = nullptr;
-
-        auto fullScreenMode = appWindowParams.windowGeometry.fullScreenMode;
-        auto &windowSize = appWindowParams.windowGeometry.size;
-        ScreenPosition & windowPosition = appWindowParams.windowGeometry.position;
-
-        auto monitorsWorkAreas = GetMonitorsWorkAreas();
-
-        // Reduce size if too big compared to the monitor
-        if (! appWindowParams.windowGeometry.sizeAuto)
+        // A windowed GLFW window needs no physical monitor. A sleeping Mac can report zero
+        // displays even though the window server and the rendering context are available.
+        int count = 0;
+        auto** monitors = glfwGetMonitors(&count);
+        const auto areas = MonitorWorkAreas(monitors, count);
+        const ScreenBounds* workArea = nullptr;
+        if (!areas.empty())
         {
-            auto workArea = monitorsWorkAreas[realMonitorIdx];
-            ForDim2(dim)
-                if (windowSize[dim] > workArea.size[dim])
-                    windowSize[dim] = workArea.size[dim];
+            if (static_cast<size_t>(geometry.monitorIdx) >= areas.size())
+            {
+                geometry.monitorIdx = 0;
+            }
+            const auto selection = SearchForMonitor(areas, appWindowParams);
+            workArea = &areas[selection.monitorIdx];
+            if (selection.newPosition)
+            {
+                windowPosition = *selection.newPosition;
+            }
+
+            if (!geometry.sizeAuto)
+            {
+                ForDim2(dim)
+                {
+                    if (windowSize[dim] > workArea->size[dim])
+                    {
+                        windowSize[dim] = workArea->size[dim];
+                    }
+                }
+            }
         }
-
-        if (fullScreenMode == FullScreenMode::FullMonitorWorkArea)
-        {
-            auto monitorBounds = monitorsWorkAreas[appWindowParams.windowGeometry.monitorIdx];
-            windowSize = monitorBounds.size;
-            appWindowParams.windowGeometry.position = monitorBounds.position;
-        }
-        else if (fullScreenMode == FullScreenMode::FullScreenDesktopResolution)
-        {
-            int nbMonitors;
-            auto monitors = glfwGetMonitors(&nbMonitors);
-            monitor = monitors[realMonitorIdx];
-
-            const GLFWvidmode *mode = glfwGetVideoMode(monitor);
-            glfwWindowHint(GLFW_RED_BITS, mode->redBits);
-            glfwWindowHint(GLFW_GREEN_BITS, mode->greenBits);
-            glfwWindowHint(GLFW_BLUE_BITS, mode->blueBits);
-            glfwWindowHint(GLFW_REFRESH_RATE, mode->refreshRate);
-            windowSize[0] = mode->width;
-            windowSize[1] = mode->height;
-        }
-        else if (fullScreenMode == FullScreenMode::FullScreen)
-        {
-            int nbMonitors;
-            auto monitors = glfwGetMonitors(&nbMonitors);
-            monitor = monitors[realMonitorIdx];
-        } else if (fullScreenMode == FullScreenMode::NoFullScreen)
-            {}
         else
         {
-            BACKEND_THROW("Unexpected fullScreenMode");
+            geometry.fullScreenMode = FullScreenMode::NoFullScreen;
+        }
+
+        if (geometry.fullScreenMode == FullScreenMode::FullMonitorWorkArea)
+        {
+            windowSize = workArea->size;
+            windowPosition = workArea->position;
+        }
+        else if (geometry.fullScreenMode != FullScreenMode::NoFullScreen)
+        {
+            monitor = monitors[geometry.monitorIdx];
+            if (monitor && geometry.fullScreenMode == FullScreenMode::FullScreenDesktopResolution)
+            {
+                const auto* mode = glfwGetVideoMode(monitor);
+                if (mode)
+                {
+                    glfwWindowHint(GLFW_RED_BITS, mode->redBits);
+                    glfwWindowHint(GLFW_GREEN_BITS, mode->greenBits);
+                    glfwWindowHint(GLFW_BLUE_BITS, mode->blueBits);
+                    glfwWindowHint(GLFW_REFRESH_RATE, mode->refreshRate);
+                    windowSize = {mode->width, mode->height};
+                }
+                else
+                {
+                    monitor = nullptr;
+                }
+            }
+            if (!monitor)
+            {
+                geometry.fullScreenMode = FullScreenMode::NoFullScreen;
+            }
         }
 
         // info.backend3DMode: not handled here
@@ -94,16 +126,8 @@ namespace HelloImGui { namespace BackendApi
             glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
         }
 
-        if (appWindowParams.borderless)
-            glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
-        else
-            glfwWindowHint(GLFW_DECORATED, GLFW_TRUE);
-
-        if (appWindowParams.resizable)
-            glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
-        else
-            glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
-
+        glfwWindowHint(GLFW_DECORATED, appWindowParams.borderless ? GLFW_FALSE : GLFW_TRUE);
+        glfwWindowHint(GLFW_RESIZABLE, appWindowParams.resizable ? GLFW_TRUE : GLFW_FALSE);
         glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
 
         // GLFW_SCALE_TO_MONITOR is set to false: we set manually the window size in screen coordinates,
@@ -111,36 +135,35 @@ namespace HelloImGui { namespace BackendApi
         // (depending on the monitor on which it is placed)
         glfwWindowHint(GLFW_SCALE_TO_MONITOR, GLFW_FALSE);
 
-        auto window = glfwCreateWindow(
-            windowSize[0], windowSize[1],
-            appWindowParams.windowTitle.c_str(),
-            monitor,  // monitor
-            noWindowSharedResources
-        );
+        auto* window = glfwCreateWindow(
+            windowSize[0], windowSize[1], appWindowParams.windowTitle.c_str(), monitor, nullptr);
         if (window == nullptr)
+        {
             BACKEND_THROW("BackendGlfw::CreateWindow / glfwCreateWindow failed");
+        }
 
-        if (appWindowParams.windowGeometry.windowSizeState == WindowSizeState::Minimized)
+        if (geometry.windowSizeState == WindowSizeState::Minimized)
+        {
             glfwIconifyWindow(window);
-        else if (appWindowParams.windowGeometry.windowSizeState == WindowSizeState::Maximized)
+        }
+        else if (geometry.windowSizeState == WindowSizeState::Maximized)
+        {
             glfwMaximizeWindow(window);
+        }
 
-
-        WindowPositionMode positionMode = appWindowParams.windowGeometry.positionMode;
-        if ( (positionMode == WindowPositionMode::FromCoords) || (fullScreenMode == FullScreenMode::FullMonitorWorkArea))
+        const auto positionMode = geometry.positionMode;
+        if (positionMode == WindowPositionMode::FromCoords ||
+            geometry.fullScreenMode == FullScreenMode::FullMonitorWorkArea)
         {
             glfwSetWindowPos(window, windowPosition[0], windowPosition[1]);
-            // We need to set the size again, in case we changed monitor
+            // We need to set the size again in case we changed monitor.
             glfwSetWindowSize(window, windowSize[0], windowSize[1]);
         }
-        else if ( (positionMode == WindowPositionMode::MonitorCenter) && (fullScreenMode==FullScreenMode::NoFullScreen))
+        else if (workArea && positionMode == WindowPositionMode::MonitorCenter &&
+                 geometry.fullScreenMode == FullScreenMode::NoFullScreen)
         {
-            auto workArea = monitorsWorkAreas[realMonitorIdx];
-            ScreenPosition centeredPosition;
-            ForDim2(dim)
-                centeredPosition[dim] = workArea.Center()[dim] - windowSize[dim] / 2;
+            const auto centeredPosition = workArea->WinPositionCentered(windowSize);
             glfwSetWindowPos(window, centeredPosition[0], centeredPosition[1]);
-            // We need to set the size again, in case we changed monitor
             glfwSetWindowSize(window, windowSize[0], windowSize[1]);
         }
 
@@ -157,23 +180,9 @@ namespace HelloImGui { namespace BackendApi
 
     std::vector<ScreenBounds> GlfwWindowHelper::GetMonitorsWorkAreas()
     {
-        int nbMonitors;
-        auto monitors = glfwGetMonitors(&nbMonitors);
-        std::vector<ScreenBounds> r;
-        for (int i =0; i < nbMonitors; ++i)
-        {
-            int x, y, w, h;
-            glfwGetMonitorWorkarea(monitors[i], &x, &y, &w, &h);
-            auto bounds = ScreenBounds{{x, y},
-                                  {w, h}};
-#ifdef _WIN32
-            // Hack because glfw and sdl behave differently on window position
-            bounds.position[1] += 12; 
-            bounds.size[1] -= 12;
-#endif
-            r.push_back(bounds);
-        }
-        return r;
+        int count = 0;
+        auto** monitors = glfwGetMonitors(&count);
+        return MonitorWorkAreas(monitors, count);
     }
 
     bool GlfwWindowHelper::IsWindowIconified(WindowPointer window)

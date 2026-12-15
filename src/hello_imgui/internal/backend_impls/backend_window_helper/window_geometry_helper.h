@@ -26,9 +26,6 @@ namespace HelloImGui
 
         // Will set the window size, after making sure it fits on the current screen
         void TrySetWindowSize(BackendApi::IBackendWindowHelper *backendWindowHelper, BackendApi::WindowPointer window, ImVec2 userWidgetsSize, std::function<void()> fnBeforeChangingWindowBounds);
-
-    private:
-        int GetMonitorIndexFromWindowPosition(BackendApi::IBackendWindowHelper *backendWindowHelper, const ScreenPosition& windowPosition) const;
     };
 
     struct SearchForMonitorResult
